@@ -15,8 +15,6 @@ import re
 import smtplib
 import socket
 import ssl
-
-import httpx
 from email.message import EmailMessage
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -44,18 +42,15 @@ def send_message(name: str, email: str, subject: str, message: str) -> None:
     if not user or not password:
         raise ContactError("The contact form is not set up yet. Please try again later.")
 
-    msg = EmailMessage()
-    msg["Subject"] = f"[Datagrove] {subject or 'New message'} — from {name}"
-    msg["From"] = f"Datagrove Contact <{user}>"
-    msg["To"] = to
-    msg["Reply-To"] = email
-    msg.set_content(f"Name: {name}\nEmail: {email}\nSubject: {subject or '-'}\n\n{message}\n")
+    # Try the configured Gmail first, then the inbox address (in case the App Password belongs to it)
+    candidates = []
+    for c in (user, "".join(to.split())):
+        if c and "@" in c and c not in candidates:
+            candidates.append(c)
 
-    # Shape check only (never the values): helps spot copy-paste mistakes
     print(
-        f"[contact] config: user_len={len(user)} user_has_at={'@' in user} "
-        f"user_ascii={user.isascii()} pass_len={len(password)} pass_letters_only={password.isalpha()} "
-        f"pass_ascii={password.isascii()}",
+        f"[contact] config: logins={len(candidates)} user_len={len(user)} to_len={len(to)} "
+        f"pass_len={len(password)} pass_letters_only={password.isalpha()}",
         flush=True,
     )
     errors = []
@@ -68,33 +63,29 @@ def send_message(name: str, email: str, subject: str, message: str) -> None:
 
     socket.getaddrinfo = ipv4_first
     try:
-        for mode, port in (("ssl", 465), ("starttls", 587)):
+        for n, login in enumerate(candidates, 1):
+            msg = EmailMessage()
+            msg["Subject"] = f"[Datagrove] {subject or 'New message'} — from {name}"
+            msg["From"] = f"Datagrove Contact <{login}>"
+            msg["To"] = to
+            msg["Reply-To"] = email
+            msg.set_content(f"Name: {name}\nEmail: {email}\nSubject: {subject or '-'}\n\n{message}\n")
             stage = "connect"
             try:
                 ctx = ssl.create_default_context()
-                if mode == "ssl":
-                    smtp = smtplib.SMTP_SSL("smtp.gmail.com", port, timeout=20, context=ctx)
-                else:
-                    smtp = smtplib.SMTP("smtp.gmail.com", port, timeout=20)
-                with smtp:
-                    stage = "hello"
-                    smtp.ehlo()
-                    if mode == "starttls":
-                        stage = "starttls"
-                        smtp.starttls(context=ctx)
-                        smtp.ehlo()
+                with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15, context=ctx) as smtp:
                     stage = "login"
-                    smtp.user, smtp.password = user, password
+                    smtp.ehlo()
+                    smtp.user, smtp.password = login, password
                     smtp.auth("LOGIN", smtp.auth_login, initial_response_ok=False)
                     stage = "send"
                     smtp.send_message(msg)
+                print(f"[contact] sent with login #{n}", flush=True)
                 return
             except smtplib.SMTPAuthenticationError as exc:
-                print(f"[contact] {mode}: Gmail rejected the login ({exc.smtp_code}). Check GMAIL_USER and GMAIL_APP_PASSWORD.", flush=True)
-                errors.append(f"{mode}@login: rejected {exc.smtp_code}")
-                break
+                errors.append(f"login #{n} rejected {exc.smtp_code}")
             except Exception as exc:
-                errors.append(f"{mode}@{stage}: {type(exc).__name__}: {str(exc)[:200]}")
+                errors.append(f"login #{n} @{stage}: {type(exc).__name__}: {str(exc)[:150]}")
     finally:
         socket.getaddrinfo = original_getaddrinfo
     print("[contact] gmail failed: " + " | ".join(errors), flush=True)

@@ -1,7 +1,11 @@
-/* Contact form
- * 1) Sends through FormSubmit (formsubmit.co) straight from the browser.
- *    The destination comes from the server at send time and is never written in the page.
- * 2) If FormSubmit is unavailable, falls back to our own API (Gmail).
+/* Contact form — delivered by FormSubmit (formsubmit.co).
+ *
+ * 1) Quick path: a "simple" form-data request (no CORS pre-check), so the page
+ *    stays put and shows the thank-you card.
+ * 2) Sure path: if the quick path is blocked, the form is submitted the classic
+ *    way FormSubmit is designed for, and FormSubmit sends the visitor back here.
+ * The destination is a private FormSubmit alias fetched at send time; the owner's
+ * email address is never written in the page.
  */
 (function () {
   var form = document.getElementById('contactForm');
@@ -10,42 +14,68 @@
   var btn = document.getElementById('cBtn');
   var sent = document.getElementById('cSent');
   var label = btn.innerHTML;
+  var SITE = location.origin;
+
+  // Returning from FormSubmit after a classic submit
+  if (/[?&]sent=1/.test(location.search)) {
+    sent.hidden = false;
+    history.replaceState(null, '', location.pathname);
+  }
 
   form.addEventListener('input', function () { err.textContent = ''; });
 
-  function postJson(url, body) {
-    return fetch(url, {
+  function getTarget(data) {
+    return fetch('/api/contact/route', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body)
-    }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, body: j }; }); });
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: data.name, email: data.email, message: data.message })
+    }).then(function (r) { return r.json(); }).then(function (j) { return j && j.ok ? j.target : null; });
   }
 
-  function viaFormSubmit(data) {
-    return postJson('/api/contact/route', { name: data.name, email: data.email, message: data.message })
-      .then(function (res) {
-        if (!res.ok || !res.body.target) return false;
-        return postJson('https://formsubmit.co/ajax/' + encodeURIComponent(res.body.target), {
-          name: data.name,
-          email: data.email,
-          _replyto: data.email,
-          _subject: '[Datagrove] ' + (data.subject || 'New message') + ' — from ' + data.name,
-          _template: 'table',
-          _captcha: 'false',
-          _honey: data.website || '',
-          subject: data.subject || '-',
-          message: data.message
-        }).then(function (r) {
-          var s = r.body && String(r.body.success);
-          // First message ever asks the owner to activate the form by email: treat as received.
-          return r.ok && (s === 'true' || /activat/i.test(r.body.message || ''));
-        });
-      })
-      .catch(function () { return false; });
+  function fields(data) {
+    return {
+      name: data.name,
+      email: data.email,
+      subject: data.subject || '-',
+      message: data.message,
+      _replyto: data.email,
+      _subject: '[Datagrove] ' + (data.subject || 'New message') + ' — from ' + data.name,
+      _template: 'table',
+      _captcha: 'false'
+    };
   }
 
-  function viaApi(data) {
-    return postJson('/api/contact', data).then(function (r) { return r.ok && r.body.ok; }).catch(function () { return false; });
+  // Quick path: multipart form data + Accept header only → no pre-check request
+  function quickSend(target, data) {
+    var fd = new FormData();
+    var f = fields(data);
+    Object.keys(f).forEach(function (k) { fd.append(k, f[k]); });
+    var ctrl = 'AbortController' in window ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 12000);
+    return fetch('https://formsubmit.co/ajax/' + encodeURIComponent(target), {
+      method: 'POST', headers: { Accept: 'application/json' }, body: fd, signal: ctrl ? ctrl.signal : undefined
+    })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { return !!j && (String(j.success) === 'true' || /activat/i.test(j.message || '')); })
+      .catch(function () { return false; })
+      .finally(function () { clearTimeout(timer); });
+  }
+
+  // Sure path: a normal form post to FormSubmit, which redirects back here
+  function classicSend(target, data) {
+    var f = fields(data);
+    f._next = SITE + '/contact?sent=1';
+    var post = document.createElement('form');
+    post.method = 'POST';
+    post.action = 'https://formsubmit.co/' + encodeURIComponent(target);
+    post.style.display = 'none';
+    Object.keys(f).forEach(function (k) {
+      var i = document.createElement('input');
+      i.type = 'hidden'; i.name = k; i.value = f[k];
+      post.appendChild(i);
+    });
+    document.body.appendChild(post);
+    post.submit();
   }
 
   form.addEventListener('submit', function (e) {
@@ -58,13 +88,17 @@
 
     btn.disabled = true;
     btn.textContent = 'Sending…';
-    viaFormSubmit(data)
-      .then(function (ok) { return ok || viaApi(data); })
-      .then(function (ok) {
-        if (ok) { form.reset(); sent.hidden = false; }
-        else err.textContent = 'Could not send your message right now. Please try again in a moment.';
+    getTarget(data)
+      .then(function (target) {
+        if (!target) throw new Error('not configured');
+        return quickSend(target, data).then(function (ok) {
+          if (ok) { form.reset(); sent.hidden = false; return; }
+          classicSend(target, data); // page leaves and comes back with the thank-you card
+          return 'leaving';
+        });
       })
-      .finally(function () { btn.disabled = false; btn.innerHTML = label; });
+      .catch(function () { err.textContent = 'Could not send your message right now. Please try again in a moment.'; })
+      .then(function (state) { if (state !== 'leaving') { btn.disabled = false; btn.innerHTML = label; } });
   });
 
   document.getElementById('cAgain').addEventListener('click', function () { sent.hidden = true; });

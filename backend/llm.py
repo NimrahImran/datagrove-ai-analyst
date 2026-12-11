@@ -19,7 +19,7 @@ log = logging.getLogger("datagrove.llm")
 logging.getLogger("httpx").setLevel(logging.WARNING)  # never log request URLs
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-DEFAULT_MODELS = ("gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest")
+DEFAULT_MODELS = ("gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest", "gemini-3.8-flash-lite")
 
 
 class LLMUnavailable(RuntimeError):
@@ -91,8 +91,8 @@ def generate_json(system: str, prompt: str, temperature: float = 0.4, timeout: f
                 no_thinking_cfg.add(model)
                 queue.insert(0, model)
                 continue
-            if resp.status_code in (429, 500, 503) and attempts[model] < 2:
-                # busy or rate limited: wait a moment and try the same model once more
+            if resp.status_code in (500, 503) and attempts[model] < 2:
+                # busy: wait a moment and try the same model once more (429 = quota used up, move on)
                 print(f"[gemini] {model}: HTTP {resp.status_code}, retrying", flush=True)
                 time.sleep(2.0)
                 queue.insert(0, model)
